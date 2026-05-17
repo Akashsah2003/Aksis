@@ -8,6 +8,8 @@ import re
 import subprocess
 from typing import Any, Awaitable, Callable
 
+from aksis.retrieval.engine import RetrievalEngine
+
 
 ToolHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
@@ -15,6 +17,8 @@ ToolHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 @dataclass
 class ToolSpec:
     name: str
+    description: str
+    parameters: dict[str, Any]
     handler: ToolHandler
 
 
@@ -22,11 +26,22 @@ class ToolRuntime:
     def __init__(self, workspace_root: str, command_timeout_s: int = 20) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.command_timeout_s = command_timeout_s
+        self.retrieval = RetrievalEngine(self.workspace_root)
         self._tools: dict[str, ToolSpec] = {}
         self._register_defaults()
 
     def available_tools(self) -> list[str]:
         return sorted(self._tools.keys())
+
+    def get_tool_metadata(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            }
+            for t in self._tools.values()
+        ]
 
     async def execute(self, tool_name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         spec = self._tools.get(tool_name)
@@ -37,16 +52,64 @@ class ToolRuntime:
         except Exception as exc:  # noqa: BLE001
             return {"success": False, "error": str(exc)}
 
-    def _register(self, name: str, handler: ToolHandler) -> None:
-        self._tools[name] = ToolSpec(name=name, handler=handler)
+    def _register(self, name: str, description: str, parameters: dict[str, Any], handler: ToolHandler) -> None:
+        self._tools[name] = ToolSpec(name=name, description=description, parameters=parameters, handler=handler)
 
     def _register_defaults(self) -> None:
-        self._register("read_file", self._read_file)
-        self._register("write_file", self._write_file)
-        self._register("grep", self._grep)
-        self._register("terminal", self._terminal)
-        self._register("git_status", self._git_status)
-        self._register("git_diff", self._git_diff)
+        self._register(
+            "read_file",
+            "Reads the full text content of a file.",
+            {"path": "string"},
+            self._read_file,
+        )
+        self._register(
+            "write_file",
+            "Creates a new file or overwrites an existing one.",
+            {"path": "string", "content": "string"},
+            self._write_file,
+        )
+        self._register(
+            "grep",
+            "Searches for a regex pattern within files.",
+            {"pattern": "string", "path": "string (optional, defaults to '.')"},
+            self._grep,
+        )
+        self._register(
+            "terminal",
+            "Executes a shell command.",
+            {"cmd": "string"},
+            self._terminal,
+        )
+        self._register(
+            "git_status",
+            "Shows current repository status.",
+            {},
+            self._git_status,
+        )
+        self._register(
+            "git_diff",
+            "Shows code changes compared to HEAD.",
+            {"ref": "string (optional)"},
+            self._git_diff,
+        )
+        self._register(
+            "symbol_lookup",
+            "Finds definitions of classes, functions, or variables. REQUIRES a 'name'.",
+            {"name": "string"},
+            self._symbol_lookup,
+        )
+        self._register(
+            "list_dir",
+            "Lists all files and directories in a given path.",
+            {"path": "string (optional, defaults to '.')"},
+            self._list_dir,
+        )
+        self._register(
+            "file_search",
+            "Searches for files by name pattern (glob) within the workspace.",
+            {"pattern": "string (e.g., '**/*.py' or 'notetaker.py')"},
+            self._file_search,
+        )
 
     def _resolve_workspace_path(self, raw_path: str) -> Path:
         target = (self.workspace_root / raw_path).resolve()
@@ -205,3 +268,64 @@ class ToolRuntime:
         ref = args.get("ref")
         cmd = "git diff" if not ref else f"git diff {ref}"
         return await self._terminal({"cmd": cmd})
+
+    async def _symbol_lookup(self, args: dict[str, Any]) -> dict[str, Any]:
+        name = args.get("name") or args.get("symbol")
+        if not name:
+            return {"success": False, "error": "Missing required arg: name"}
+        max_results = args.get("max_results", 20)
+        path = args.get("path")
+        try:
+            max_results = int(max_results)
+        except Exception:  # noqa: BLE001
+            max_results = 20
+        symbols = self.retrieval.symbol_lookup(name=str(name), max_results=max_results, path=path)
+        return {
+            "success": True,
+            "content": "\n".join(
+                f"{s.type} {s.name} -> {s.file_path}:{s.start_line}-{s.end_line}" for s in symbols
+            ),
+            "symbols": [
+                {
+                    "name": s.name,
+                    "type": s.type,
+                    "file_path": s.file_path,
+                    "start_line": s.start_line,
+                    "end_line": s.end_line,
+                }
+                for s in symbols
+            ],
+        }
+
+    async def _list_dir(self, args: dict[str, Any]) -> dict[str, Any]:
+        path = args.get("path", ".")
+        try:
+            target = self._resolve_workspace_path(path)
+            if not target.exists():
+                return {"success": False, "error": f"Path not found: {path}"}
+            if not target.is_dir():
+                return {"success": False, "error": f"Path is not a directory: {path}"}
+
+            items = []
+            for item in target.iterdir():
+                # Skip hidden files
+                if item.name.startswith("."):
+                    continue
+                type_str = "DIR" if item.is_dir() else "FILE"
+                items.append(f"[{type_str}] {item.name}")
+
+            return {"success": True, "content": "\n".join(items) or "(Empty directory)"}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
+    async def _file_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        pattern = args.get("pattern")
+        if not pattern:
+            return {"success": False, "error": "Missing required arg: pattern"}
+        try:
+            matches = list(self.workspace_root.rglob(pattern))
+            # Limit results
+            results = [str(m.relative_to(self.workspace_root)) for m in matches[:50]]
+            return {"success": True, "content": "\n".join(results) or "No files matched."}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}

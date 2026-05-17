@@ -81,6 +81,34 @@ class SQLiteStorage:
                     duration_ms INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (run_id) REFERENCES runs(id)
                 );
+
+                CREATE TABLE IF NOT EXISTS memories (
+                    id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL,
+                    session_id TEXT,
+                    memory_type TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (workspace_id) REFERENCES workspaces(id),
+                    FOREIGN KEY (session_id) REFERENCES sessions(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS session_state (
+                    session_id TEXT PRIMARY KEY,
+                    goal TEXT,
+                    status TEXT,
+                    state_json TEXT,
+                    updated_at TEXT,
+                    FOREIGN KEY (session_id) REFERENCES sessions(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS session_summary (
+                    session_id TEXT PRIMARY KEY,
+                    summary_text TEXT,
+                    key_decisions_json TEXT,
+                    updated_at TEXT,
+                    FOREIGN KEY (session_id) REFERENCES sessions(id)
+                );
                 """
             )
             self._migrate_schema(conn)
@@ -96,6 +124,51 @@ class SQLiteStorage:
             )
         if "duration_ms" not in columns:
             conn.execute("ALTER TABLE run_steps ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0")
+
+        # Check for memories table
+        tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "memories" not in tables:
+            conn.execute(
+                """
+                CREATE TABLE memories (
+                    id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL,
+                    session_id TEXT,
+                    memory_type TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (workspace_id) REFERENCES workspaces(id),
+                    FOREIGN KEY (session_id) REFERENCES sessions(id)
+                )
+                """
+            )
+
+        if "session_state" not in tables:
+            conn.execute(
+                """
+                CREATE TABLE session_state (
+                    session_id TEXT PRIMARY KEY,
+                    goal TEXT,
+                    status TEXT,
+                    state_json TEXT,
+                    updated_at TEXT,
+                    FOREIGN KEY (session_id) REFERENCES sessions(id)
+                )
+                """
+            )
+
+        if "session_summary" not in tables:
+            conn.execute(
+                """
+                CREATE TABLE session_summary (
+                    session_id TEXT PRIMARY KEY,
+                    summary_text TEXT,
+                    key_decisions_json TEXT,
+                    updated_at TEXT,
+                    FOREIGN KEY (session_id) REFERENCES sessions(id)
+                )
+                """
+            )
 
     def create_workspace(self, workspace: Workspace) -> Workspace:
         with self.connect() as conn:
@@ -205,6 +278,24 @@ class SQLiteStorage:
                 ),
             )
 
+    def list_runs_for_session(self, session_id: str) -> list[AgentRun]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE session_id = ? ORDER BY started_at ASC",
+                (session_id,),
+            ).fetchall()
+        return [
+            AgentRun(
+                id=row["id"],
+                session_id=row["session_id"],
+                objective=row["objective"],
+                status=RunStatus(row["status"]),
+                started_at=_from_iso(row["started_at"]),
+                completed_at=_from_iso(row["completed_at"]) if row["completed_at"] else None,
+            )
+            for row in rows
+        ]
+
     def create_run_step(self, step: RunStep) -> RunStep:
         with self.connect() as conn:
             conn.execute(
@@ -269,3 +360,127 @@ class SQLiteStorage:
                 )
             steps.append(step)
         return steps
+
+    def create_memory(self, memory: Any) -> Any:
+        # Using Any to avoid circular import with Memory model
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO memories (id, workspace_id, session_id, memory_type, content, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    memory.id,
+                    memory.workspace_id,
+                    memory.session_id,
+                    memory.memory_type.value,
+                    memory.content,
+                    _to_iso(memory.created_at),
+                ),
+            )
+        return memory
+
+    def list_memories(self, workspace_id: str, session_id: str | None = None) -> list[dict]:
+        with self.connect() as conn:
+            if session_id:
+                # Get both workspace-wide and session-specific memories
+                rows = conn.execute(
+                    "SELECT * FROM memories WHERE workspace_id = ? OR session_id = ? ORDER BY created_at ASC",
+                    (workspace_id, session_id),
+                ).fetchall()
+            else:
+                # Get only workspace-wide memories
+                rows = conn.execute(
+                    "SELECT * FROM memories WHERE workspace_id = ? AND session_id IS NULL ORDER BY created_at ASC",
+                    (workspace_id,),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_session_state(self, state: Any) -> None:
+        from aksis.sessions.working_memory import SessionState
+        
+        state_dict = {
+            "completed_steps": state.completed_steps,
+            "pending_steps": state.pending_steps,
+            "current_step": state.current_step,
+            "working_context": state.working_context,
+            "last_action": state.last_action,
+            "last_result": state.last_result,
+            "failures": state.failures,
+        }
+        
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO session_state (session_id, goal, status, state_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    state.session_id,
+                    state.goal,
+                    state.status,
+                    json.dumps(state_dict),
+                    _to_iso(state.updated_at),
+                ),
+            )
+
+    def get_session_state(self, session_id: str) -> Any | None:
+        from aksis.sessions.working_memory import SessionState
+        
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM session_state WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        
+        if row is None:
+            return None
+            
+        state_data = json.loads(row["state_json"])
+        return SessionState(
+            session_id=row["session_id"],
+            goal=row["goal"],
+            status=row["status"],
+            completed_steps=state_data.get("completed_steps", []),
+            pending_steps=state_data.get("pending_steps", []),
+            current_step=state_data.get("current_step", ""),
+            working_context=state_data.get("working_context", {}),
+            last_action=state_data.get("last_action", ""),
+            last_result=state_data.get("last_result", ""),
+            failures=state_data.get("failures", []),
+            updated_at=_from_iso(row["updated_at"]),
+        )
+
+    def save_session_summary(self, summary: Any) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO session_summary (session_id, summary_text, key_decisions_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    summary.session_id,
+                    summary.summary_text,
+                    json.dumps(summary.key_decisions),
+                    _to_iso(summary.updated_at),
+                ),
+            )
+
+    def get_session_summary(self, session_id: str) -> Any | None:
+        from aksis.sessions.working_memory import SessionSummary
+        
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM session_summary WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        
+        if row is None:
+            return None
+            
+        return SessionSummary(
+            session_id=row["session_id"],
+            summary_text=row["summary_text"],
+            key_decisions=json.loads(row["key_decisions_json"]),
+            updated_at=_from_iso(row["updated_at"]),
+        )

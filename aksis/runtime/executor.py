@@ -11,6 +11,9 @@ class ToolExecutor(ABC):
     def available_tools(self) -> list[str]:
         return []
 
+    def get_tool_metadata(self) -> list[dict[str, Any]]:
+        return []
+
     @abstractmethod
     async def execute(self, action: PlannedAction) -> dict[str, Any]:
         raise NotImplementedError
@@ -30,6 +33,9 @@ class RuntimeToolExecutor(ToolExecutor):
 
     def available_tools(self) -> list[str]:
         return self.tools.available_tools()
+
+    def get_tool_metadata(self) -> list[dict[str, Any]]:
+        return self.tools.get_tool_metadata()
 
     async def execute(self, action: PlannedAction) -> dict[str, Any]:
         if action.tool_name is None:

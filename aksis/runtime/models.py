@@ -27,6 +27,9 @@ class PlannedAction:
     tool_name: str | None = None
     args: dict[str, Any] | None = None
     final_response: str | None = None
+    reasoning: str = ""
+    current_step: str = ""
+    pending_steps: list[str] = field(default_factory=list)
 
 
 @dataclass

@@ -5,15 +5,25 @@ import re
 import time
 import traceback
 
+from aksis.context.engine import ContextEngine
 from aksis.inference.manager import InferenceManager
 from aksis.inference.models import ChatMessage, ChatRequest
+from aksis.memory.engine import MemoryManager
 from aksis.prompts.runtime import RuntimePromptFactory
 from aksis.runtime.executor import ToolExecutor
 from aksis.runtime.models import AgentRun, PlannedAction, RunStatus, RunStep, StepStatus
 from aksis.runtime.planner import Planner
 from aksis.runtime.validator import ActionValidator
+from aksis.sessions.working_memory_manager import WorkingMemoryManager
 from aksis.shared.types import utc_now
 from aksis.storage.sqlite import SQLiteStorage
+
+
+from typing import Any, Callable
+
+# Simple event type for UI feedback
+RuntimeEvent = dict[str, Any]
+RuntimeCallback = Callable[[RuntimeEvent], None]
 
 
 class RuntimeEngine:
@@ -29,6 +39,9 @@ class RuntimeEngine:
         max_steps: int = 8,
         max_retries: int = 2,
         prompt_factory: RuntimePromptFactory | None = None,
+        context_engine: ContextEngine | None = None,
+        memory_manager: MemoryManager | None = None,
+        working_memory_manager: WorkingMemoryManager | None = None,
     ) -> None:
         self.storage = storage
         self.inference = inference
@@ -40,16 +53,66 @@ class RuntimeEngine:
         self.max_steps = max_steps
         self.max_retries = max_retries
         self.prompt_factory = prompt_factory or RuntimePromptFactory()
+        self.context_engine = context_engine or ContextEngine(
+            inference=inference,
+            model=model,
+            provider_name=provider_name,
+            prompt_factory=self.prompt_factory,
+            workspace_root=storage.db_path.parent.parent.as_posix(), # Resolves to the project root
+        )
+        self.memory_manager = memory_manager or MemoryManager(
+            storage=storage,
+            inference=inference,
+            model=model,
+            provider_name=provider_name,
+            prompt_factory=self.prompt_factory,
+        )
+        self.working_memory_manager = working_memory_manager or WorkingMemoryManager(
+            storage=storage,
+            inference=inference,
+            model=model,
+            provider_name=provider_name,
+            prompt_factory=self.prompt_factory,
+        )
 
-    async def execute(self, session_id: str, objective: str) -> AgentRun:
+    async def execute(
+        self,
+        session_id: str,
+        objective: str,
+        on_event: RuntimeCallback | None = None,
+    ) -> AgentRun:
+        def emit(event_type: str, **kwargs: Any) -> None:
+            if on_event:
+                on_event({"type": event_type, "timestamp": time.perf_counter(), **kwargs})
+
+        # Reconstruct session history
+        history: list[ChatMessage] = []
+        previous_runs = self.storage.list_runs_for_session(session_id)
+        # Only take last 5 runs to avoid initial overflow before compaction
+        for prev_run in previous_runs[-5:]:
+            history.append(ChatMessage(role="user", content=prev_run.objective))
+            steps = self.storage.list_run_steps(prev_run.id)
+            for step in steps:
+                if step.action and step.action.type == "final":
+                    history.append(ChatMessage(role="assistant", content=step.action.final_response or ""))
+                    break
+
+        # Load WMS state and summary
+        wms_state = self.working_memory_manager.get_or_create_state(session_id, objective)
+        wms_summary = self.working_memory_manager.get_summary(session_id)
+
         run = self.storage.create_run(AgentRun(session_id=session_id, objective=objective))
+        steps: list[RunStep] = []
         prompts = self.prompt_factory.build(
             objective=objective,
             available_tools=self.executor.available_tools(),
+            tool_metadata=self.executor.get_tool_metadata(),
         )
+        # Initial conversation includes history
         conversation: list[ChatMessage] = [
             ChatMessage(role="system", content=prompts.system_prompt),
             ChatMessage(role="user", content=prompts.task_prompt),
+            *history,
             ChatMessage(role="user", content=prompts.context_prompt),
             ChatMessage(role="user", content=prompts.tool_prompt),
         ]
@@ -58,6 +121,9 @@ class RuntimeEngine:
             "required": ["type"],
             "properties": {
                 "type": {"type": "string"},
+                "reasoning": {"type": "string"},
+                "current_step": {"type": "string"},
+                "pending_steps": {"type": "array", "items": {"type": "string"}},
                 "tool": {"type": "string"},
                 "args": {"type": "object"},
                 "message": {"type": "string"},
@@ -68,7 +134,12 @@ class RuntimeEngine:
             successful_tool_calls = 0
             for _ in range(self.max_steps):
                 step_started = time.perf_counter()
-                action = await self._next_action(conversation, schema, prompts.repair_prompt)
+                emit("step_start")
+                
+                emit("thought_start")
+                action = await self._next_action(conversation, schema, prompts.repair_prompt, session_id, wms_state, wms_summary)
+                emit("thought_end", action=action)
+
                 if action.type == "final":
                     if self._requires_tool_first(objective) and successful_tool_calls == 0:
                         conversation.append(
@@ -80,35 +151,70 @@ class RuntimeEngine:
                                 ),
                             )
                         )
+                        emit("error", message="Final response rejected: tool call required first.")
                         continue
-                    self.storage.create_run_step(
-                        RunStep(
-                            run_id=run.id,
-                            reasoning="Final response selected.",
-                            action=action,
-                            observation={"message": action.final_response},
-                            status=StepStatus.COMPLETED,
-                            duration_ms=int((time.perf_counter() - step_started) * 1000),
-                        )
+                    
+                    # Update WMS State
+                    await self.working_memory_manager.update_state_after_step(
+                        session_id=session_id,
+                        action_type="final",
+                        tool_name=None,
+                        args=None,
+                        observation={"message": action.final_response},
+                        reasoning=action.reasoning,
+                        current_step=action.current_step,
+                        pending_steps=action.pending_steps
                     )
+
+                    step = RunStep(
+                        run_id=run.id,
+                        reasoning="Final response selected.",
+                        action=action,
+                        observation={"message": action.final_response},
+                        status=StepStatus.COMPLETED,
+                        duration_ms=int((time.perf_counter() - step_started) * 1000),
+                    )
+                    self.storage.create_run_step(step)
+                    steps.append(step)
                     run.status = RunStatus.COMPLETED
                     run.completed_at = utc_now()
                     self.storage.update_run_status(run.id, run.status, run.completed_at)
+                    await self.memory_manager.extract_and_store(run, steps)
+                    
+                    # Periodic summary refresh
+                    await self.working_memory_manager.refresh_summary(session_id, conversation)
+                    
+                    emit("run_complete", status="COMPLETED")
                     return run
 
+                emit("tool_start", tool=action.tool_name, args=action.args)
                 observation = await self.executor.execute(action)
+                emit("tool_end", tool=action.tool_name, success=observation.get("success"))
+
+                # Update WMS State
+                await self.working_memory_manager.update_state_after_step(
+                    session_id=session_id,
+                    action_type="tool_call",
+                    tool_name=action.tool_name,
+                    args=action.args,
+                    observation=observation,
+                    reasoning=action.reasoning,
+                    current_step=action.current_step,
+                    pending_steps=action.pending_steps
+                )
+
                 if observation.get("success"):
                     successful_tool_calls += 1
-                self.storage.create_run_step(
-                    RunStep(
-                        run_id=run.id,
-                        reasoning=f"Executed tool '{action.tool_name}'.",
-                        action=action,
-                        observation=observation,
-                        status=StepStatus.COMPLETED if observation.get("success") else StepStatus.FAILED,
-                        duration_ms=int((time.perf_counter() - step_started) * 1000),
-                    )
+                step = RunStep(
+                    run_id=run.id,
+                    reasoning=f"Executed tool '{action.tool_name}'.",
+                    action=action,
+                    observation=observation,
+                    status=StepStatus.COMPLETED if observation.get("success") else StepStatus.FAILED,
+                    duration_ms=int((time.perf_counter() - step_started) * 1000),
                 )
+                self.storage.create_run_step(step)
+                steps.append(step)
                 conversation.append(
                     ChatMessage(
                         role="assistant",
@@ -124,25 +230,30 @@ class RuntimeEngine:
             run.status = RunStatus.FAILED
             run.completed_at = utc_now()
             self.storage.update_run_status(run.id, run.status, run.completed_at)
+            await self.memory_manager.extract_and_store(run, steps)
+            emit("run_complete", status="FAILED", message="Max steps reached.")
             return run
         except Exception as exc:
-            self.storage.create_run_step(
-                RunStep(
-                    run_id=run.id,
-                    reasoning="Runtime failure.",
-                    action=None,
-                    observation={
-                        "error": str(exc),
-                        "error_type": type(exc).__name__,
-                        "traceback": traceback.format_exc(),
-                    },
-                    status=StepStatus.FAILED,
-                    duration_ms=0,
-                )
+            emit("error", message=str(exc))
+            step = RunStep(
+                run_id=run.id,
+                reasoning="Runtime failure.",
+                action=None,
+                observation={
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "traceback": traceback.format_exc(),
+                },
+                status=StepStatus.FAILED,
+                duration_ms=0,
             )
+            self.storage.create_run_step(step)
+            steps.append(step)
             run.status = RunStatus.FAILED
             run.completed_at = utc_now()
             self.storage.update_run_status(run.id, run.status, run.completed_at)
+            await self.memory_manager.extract_and_store(run, steps)
+            emit("run_complete", status="FAILED", message=str(exc))
             return run
 
     async def _next_action(
@@ -150,12 +261,21 @@ class RuntimeEngine:
         conversation: list[ChatMessage],
         schema: dict,
         repair_prompt: str,
+        session_id: str,
+        state: SessionState | None = None,
+        summary: SessionSummary | None = None,
     ) -> PlannedAction:
         last_error: Exception | None = None
+
+        # Retrieve memories
+        workspace_id = self._get_workspace_id_for_session(session_id)
+        memories = self.memory_manager.retrieve(workspace_id, session_id)
+
         for _ in range(self.max_retries + 1):
+            compacted_conversation = await self.context_engine.compact(conversation, memories, state, summary)
             request = ChatRequest(
                 model=self.model,
-                messages=conversation,
+                messages=compacted_conversation,
                 response_schema=schema,
                 temperature=0.0,
             )
@@ -220,18 +340,23 @@ class RuntimeEngine:
         omitted = len(text) - len(head) - len(tail)
         return f"{head}\n\n... [omitted {omitted} chars] ...\n\n{tail}"
 
+    def _get_workspace_id_for_session(self, session_id: str) -> str:
+        with self.storage.connect() as conn:
+            row = conn.execute("SELECT workspace_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            return row["workspace_id"] if row else "unknown"
+
     def _requires_tool_first(self, objective: str) -> bool:
         lowered = objective.lower()
+        # More specific patterns to avoid forcing tools on simple queries
         patterns = [
-            r"\bread\b",
-            r"\bfile\b",
-            r"\bcode\b",
-            r"\brepo\b",
-            r"\bsummar",
+            r"\bread\b.*\bfile\b",
+            r"\bwrite\b.*\bfile\b",
+            r"\bedit\b.*\bfile\b",
+            r"\bshow\b.*\bcode\b",
+            r"\blist\b.*\bfiles\b",
+            r"\brun\b.*\btests\b",
             r"\bsearch\b",
             r"\bfind\b",
             r"\bgit\b",
-            r"\bcreate\b.*\bfile\b",
-            r"\bwrite\b.*\bfile\b",
         ]
         return any(re.search(p, lowered) for p in patterns)
